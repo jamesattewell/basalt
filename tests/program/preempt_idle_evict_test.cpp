@@ -83,6 +83,8 @@ struct PreemptSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         sh->events.push_back("prefill:" + std::to_string(slot) + ":" + std::to_string(r.n_tokens));
+        if (needs_backing && sh->pool_limit && sh->slot_kv_bytes[(size_t) slot] < (uint64_t) (r.pos + r.n_tokens) * sh->bytes_per_token)
+            sh->events.push_back("unbacked:" + std::to_string(slot));
         auto res = feed(r.tokens, r.n_tokens, r.pos);
         if (res.ok() && r.progress) r.progress(r.n_tokens);
         return res;
@@ -394,14 +396,12 @@ void test_parked_branch_past_the_pool() {
         }
         if (mode == idle_short || mode == idle_no_ram) CHECK(other.cached && h.sh->slot_kv_bytes[1] == 60 * K);
         if (mode == short_match) CHECK(other.active && !other.swapped);
-        if (!mounted) {   // the refused mount gave the slot's KV back: the prompt's room is backed again before it is read
-            const auto& ev = h.sh->events;
-            const std::string b = std::to_string(run.slot);
-            const auto refused = std::find(ev.begin(), ev.end(), "refused:" + b);
-            const auto prefill = std::find(refused, ev.end(), "prefill:" + b + ":39999");
-            CHECK(refused != ev.end() && prefill != ev.end());
-            CHECK(std::find_if(refused, prefill, [&](const std::string& e) { return e.rfind("kv_back:" + b + ":", 0) == 0; }) != prefill);
-        }
+        // a refused mount gave the slot's KV back: what is read has to be backed again first
+        const auto seen = [&](const char* what) {
+            return std::count(h.sh->events.begin(), h.sh->events.end(), what + std::to_string(run.slot));
+        };
+        CHECK(seen("refused:") > 0);
+        CHECK(seen("unbacked:") == 0);
         // BGEN leaves the final prompt token for decode, but for slot 0 its first window has run
         const size_t fed = prompt.size() - (run.slot == 0 ? 0 : 1);
         uint64_t hash = 0;
